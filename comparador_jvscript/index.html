@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Comparador de CDR - Retorna Linha Completa</title>
+    <style>
+        body { font-family: Arial, sans-serif; background-color: #f4f7f6; color: #333; padding: 20px; }
+        .container { max-width: 650px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        h2 { text-align: center; color: #2c3e50; }
+        .upload-group { margin-bottom: 20px; border: 2px dashed #bdc3c7; padding: 20px; border-radius: 6px; text-align: center;}
+        .upload-group label { display: block; font-weight: bold; margin-bottom: 10px; color: #34495e;}
+        button { display: block; width: 100%; background: #27ae60; color: white; border: none; padding: 15px; font-size: 16px; border-radius: 4px; cursor: pointer; transition: background 0.3s; font-weight: bold;}
+        button:hover { background: #2ecc71; }
+        #resultado { margin-top: 20px; padding: 15px; background: #e8f8f5; border-radius: 4px; display: none; }
+        .download-btn { background: #3498db; margin-top: 15px; }
+        .download-btn:hover { background: #2980b9; }
+        .config-group { background: #ecf0f1; padding: 15px; border-radius: 6px; margin-bottom: 20px; font-size: 14px;}
+        .obs { font-size: 12px; color: #7f8c8d; margin-top: 5px; display: block; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>Comparador de CDR <br><small>Retorna a linha inteira do Fornecedor</small></h2>
+    <p style="text-align: center;">Identifica números de destino exclusivos e extrai a linha completa (CSV ou TXT).</p>
+
+    <div class="config-group">
+        <strong>⚙️ Configuração de Extração:</strong><br>
+        <label style="margin-top: 10px; display: block;">
+            <input type="checkbox" id="apenasDestino" checked> 
+            Priorizar Número de Destino (Analisa apenas o último telefone encontrado em cada linha)
+        </label>
+        <span class="obs">* Ideal para CDRs. Se desmarcado, ele buscará por qualquer telefone (origem ou destino) na linha.</span>
+    </div>
+
+    <div class="upload-group">
+        <label for="fileFornecedor">1. Arquivo do Fornecedor (As linhas deste arquivo serão extraídas)</label>
+        <input type="file" id="fileFornecedor" accept=".txt,.csv">
+    </div>
+
+    <div class="upload-group">
+        <label for="fileBrasilfone">2. Arquivo BRASILFONE (Base de exclusão / Dicionário)</label>
+        <input type="file" id="fileBrasilfone" accept=".txt,.csv">
+    </div>
+
+    <button onclick="processarArquivos()">Comparar CDRs</button>
+
+    <div id="resultado">
+        <h3 id="res-titulo">Análise Concluída!</h3>
+        <p id="res-texto"></p>
+        <button id="btnDownload" class="download-btn" style="display:none;" onclick="baixarArquivo()">Baixar Linhas Exclusivas (.csv)</button>
+    </div>
+</div>
+
+<script>
+    let linhasExclusivasGlobal = [];
+
+    // Função universal para extrair telefones de uma linha (seja CSV ou bloco grudado)
+    function extrairNumerosDaLinha(linha, apenasDestino) {
+        let numerosEncontrados = [];
+        const regexCacador = /55([1-9]{2}[2-9][0-9]{7,8})/g;
+        
+        // Se a linha for CSV (separada por vírgula ou ponto-e-vírgula)
+        if (linha.includes(';') || linha.includes(',')) {
+            let partes = linha.split(/[;,]/);
+            for (let col of partes) {
+                let num = col.replace(/\D/g, '');
+                if (num.startsWith('55') && num.length >= 12) num = num.substring(2);
+                if (num.length === 10 || num.length === 11) numerosEncontrados.push(num);
+            }
+        } 
+        // Se a linha for um bloco contínuo de texto (Fixed-width)
+        else {
+            let matches = [...linha.matchAll(regexCacador)];
+            if (matches.length > 0) {
+                for (const match of matches) {
+                    numerosEncontrados.push(match[1]); // Pega só o DDD + Número
+                }
+            } else {
+                // Fallback para listas simples (ex: apenas o número na linha sem 55)
+                let num = linha.replace(/\D/g, '');
+                if (num.startsWith('55') && num.length >= 12) num = num.substring(2);
+                if (num.length === 10 || num.length === 11) numerosEncontrados.push(num);
+            }
+        }
+
+        // Se o usuário quer priorizar o destino, pegamos o último telefone válido da linha
+        if (apenasDestino && numerosEncontrados.length > 1) {
+            return [numerosEncontrados[numerosEncontrados.length - 1]];
+        }
+        
+        return numerosEncontrados;
+    }
+
+    // Etapa 1: Lê a Brasilfone e cria o Set de exclusão
+    function construirBaseExclusao(file, apenasDestino) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                const linhas = e.target.result.split('\n');
+                const setExclusao = new Set();
+                
+                for (let linha of linhas) {
+                    linha = linha.trim();
+                    if (!linha) continue;
+                    
+                    let numeros = extrairNumerosDaLinha(linha, apenasDestino);
+                    for (let num of numeros) {
+                        setExclusao.add(num);
+                    }
+                }
+                resolve(setExclusao);
+            };
+            reader.onerror = reject;
+            reader.readAsText(file);
+        });
+    }
+
+    // Etapa 2: Lê o Fornecedor e guarda as LINHAS INTEIRAS que não estão na Brasilfone
+    function encontrarLinhasExclusivas(file, setBrasilfone, apenasDestino) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                const linhas = e.target.result.split('\n');
+                const linhasSalvas = [];
+                
+                for (let i = 0; i < linhas.length; i++) {
+                    let linhaOriginal = linhas[i].trim();
+                    if (!linhaOriginal) continue;
+                    
+                    let numerosNaLinha = extrairNumerosDaLinha(linhaOriginal, apenasDestino);
+                    
+                    // Lógica para preservar o cabeçalho do CSV (se a primeira linha não tiver telefones)
+                    if (i === 0 && numerosNaLinha.length === 0) {
+                        linhasSalvas.push(linhaOriginal);
+                        continue;
+                    }
+
+                    // Verifica se o(s) número(s) desta linha existem na Brasilfone
+                    if (numerosNaLinha.length > 0) {
+                        let linhaExclusiva = false;
+                        for (let num of numerosNaLinha) {
+                            if (!setBrasilfone.has(num)) {
+                                linhaExclusiva = true; // Achou um número que a Brasilfone não tem!
+                                break;
+                            }
+                        }
+                        
+                        // Se for exclusiva, guarda a linha completa!
+                        if (linhaExclusiva) {
+                            linhasSalvas.push(linhaOriginal);
+                        }
+                    }
+                }
+                resolve(linhasSalvas);
+            };
+            reader.onerror = reject;
+            reader.readAsText(file);
+        });
+    }
+
+    async function processarArquivos() {
+        const fileFornecInput = document.getElementById('fileFornecedor');
+        const fileBrasilInput = document.getElementById('fileBrasilfone');
+        const btnDownload = document.getElementById('btnDownload');
+        const resultadoDiv = document.getElementById('resultado');
+        const resTexto = document.getElementById('res-texto');
+        const apenasDestino = document.getElementById('apenasDestino').checked;
+
+        if (!fileFornecInput.files[0] || !fileBrasilInput.files[0]) {
+            alert("Por favor, selecione os dois arquivos para iniciar.");
+            return;
+        }
+
+        resultadoDiv.style.display = 'block';
+        resTexto.innerHTML = "Analisando linhas e comparando rotas... Aguarde um instante.";
+        btnDownload.style.display = 'none';
+
+        try {
+            // 1. Cria o mapa da Brasilfone
+            const setBrasilfone = await construirBaseExclusao(fileBrasilInput.files[0], apenasDestino);
+            
+            // 2. Compara o Fornecedor e extrai as linhas inteiras
+            linhasExclusivasGlobal = await encontrarLinhasExclusivas(fileFornecInput.files[0], setBrasilfone, apenasDestino);
+
+            // Calcula quantas linhas reais de dados foram achadas (descontando o cabeçalho, se existir)
+            let qtdRegistros = linhasExclusivasGlobal.length;
+            let temCabecalho = (linhasExclusivasGlobal.length > 0 && extrairNumerosDaLinha(linhasExclusivasGlobal[0], false).length === 0);
+            if (temCabecalho) qtdRegistros--;
+
+            if (qtdRegistros <= 0) {
+                resTexto.innerHTML = `<strong>Nenhuma diferença encontrada!</strong><br>Todos os destinos do Fornecedor já constam na base da Brasilfone.`;
+            } else {
+                resTexto.innerHTML = `Sucesso! Foram encontradas <strong>${qtdRegistros} linhas</strong> contendo destinos exclusivos do fornecedor.`;
+                btnDownload.style.display = 'block';
+            }
+
+        } catch (error) {
+            console.error(error);
+            resTexto.innerHTML = "Erro ao processar. Verifique se os arquivos são planilhas/textos válidos.";
+        }
+    }
+
+    // Função de download agora salva como .CSV para abrir direto em colunas no Excel
+    function baixarArquivo() {
+        const conteudo = linhasExclusivasGlobal.join('\n');
+        const blob = new Blob([conteudo], { type: 'text/csv;charset=utf-8;' });
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.style.display = 'none';
+        a.href = url;
+        a.download = 'linhas_exclusivas_fornecedor.csv';
+        document.body.appendChild(a);
+        a.click();
+        window.URL.revokeObjectURL(url);
+    }
+</script>
+
+</body>
+</html>
